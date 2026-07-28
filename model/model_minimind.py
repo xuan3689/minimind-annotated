@@ -3,28 +3,42 @@ from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
-
+'''
+┌─────────────────────────────────────┐
+│ 1. MiniMindConfig     —— 模型配置（参数设置）  
+│ 2. RMSNorm            —— 归一化层             
+│ 3. Attention          —— 自注意力机制        
+│ 4. FeedForward        —— 前馈神经网络          
+│ 5. MOEFeedForward     —— 混合专家前馈（跳过）  
+│ 6. MiniMindBlock      —— 1个Transformer层     
+│ 7. MiniMindModel      —— N个Block串起来       
+│ 8. MiniMindForCausalLM—— 最外层包装            
+└─────────────────────────────────────┘
+'''
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Config
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
-class MiniMindConfig(PretrainedConfig):
+class MiniMindConfig(PretrainedConfig):#这个配置类继承自 HuggingFace 的 PretrainedConfig，这样你的模型可以跟 transformers 库兼容。
+    '''
+    以下是模型配置文件
+    '''
     model_type = "minimind"
     def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
         super().__init__(**kwargs)
-        self.hidden_size = hidden_size
-        self.num_hidden_layers = num_hidden_layers
+        self.hidden_size = hidden_size  # hidden_size = 768	每个词的向量维度	相当于给每个词用768个数字来描述
+        self.num_hidden_layers = num_hidden_layers  #   num_hidden_layers = 8	Transformer 的层数	相当于把加工流程重复8次
         self.use_moe = use_moe
         self.dropout = kwargs.get("dropout", 0.0)
-        self.vocab_size = kwargs.get("vocab_size", 6400)
+        self.vocab_size = kwargs.get("vocab_size", 6400)    #   vocab_size = 6400	词表大小	模型一共认识6400个不同的词/子词
         self.bos_token_id = kwargs.get("bos_token_id", 1)
         self.eos_token_id = kwargs.get("eos_token_id", 2)
         self.flash_attn = kwargs.get("flash_attn", True)
-        self.num_attention_heads = kwargs.get("num_attention_heads", 8)
-        self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
-        self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
+        self.num_attention_heads = kwargs.get("num_attention_heads", 8) #   num_attention_heads = 8	注意力头数	同时从8个不同角度观察句子
+        self.num_key_value_heads = kwargs.get("num_key_value_heads", 4) #   num_key_value_heads = 4	KV头数（GQA）	节省内存的技巧，只有4个KV头，但8个Q头
+        self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)    #   head_dim = 96	每个头的维度	768 ÷ 8 = 96
         self.hidden_act = kwargs.get("hidden_act", 'silu')
-        self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)
-        self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
+        self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)    #   默认值不是固定的768，而是 math.ceil(768 * 3.14 / 64) * 64 = 768。为什么这么算？就是取一个接近 hidden_size * 3.14 的、能被64整除的数。因为 GPU 对 64 的倍数计算最快。这就是一个工程优化，不是数学原理。
+        self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768) #   max_position_embeddings = 32768	最大位置数	模型能处理的最长文本长度
         self.rms_norm_eps = kwargs.get("rms_norm_eps", 1e-6)
         self.rope_theta = kwargs.get("rope_theta", 1e6)
         self.tie_word_embeddings = kwargs.get("tie_word_embeddings", True)
@@ -48,12 +62,18 @@ class MiniMindConfig(PretrainedConfig):
 #                                     MiniMind Model
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 class RMSNorm(torch.nn.Module):
+    '''
+    一种简化版的LayerNorm -> 归一化层
+    '''
     def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps  # 防止除以 0 的极小常数 (0.00001)
+        self.weight = nn.Parameter(torch.ones(dim)) # 可学习的缩放参数 gamma
 
     def norm(self, x):
+        # x.pow(2).mean(-1, keepdim=True)：把每个词的 768 个数字求平方、算平均（求均方值）
+        # torch.rsqrt(...)：开根号再取倒数，相当于计算 1 / RMS(x)
+        # 最终相乘：让这 768 个数字的整体波动幅度归一化到标准范围
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, x):
@@ -89,6 +109,10 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     return (x[:, :, :, None, :].expand(bs, slen, num_key_value_heads, n_rep, head_dim).reshape(bs, slen, num_key_value_heads * n_rep, head_dim))
 
 class Attention(nn.Module):
+
+    '''
+    计算每个词和其他词的关系————多头自注意力
+    '''
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.num_key_value_heads = config.num_attention_heads if config.num_key_value_heads is None else config.num_key_value_heads
@@ -134,6 +158,9 @@ class Attention(nn.Module):
         return output, past_kv
 
 class FeedForward(nn.Module):
+    '''
+    对每个词独立做非线性变换————FFN（前馈网络）
+    '''
     def __init__(self, config: MiniMindConfig, intermediate_size: int = None):
         super().__init__()
         intermediate_size = intermediate_size or config.intermediate_size
@@ -176,6 +203,11 @@ class MOEFeedForward(nn.Module):
         return y.view(batch_size, seq_len, hidden_dim)
 
 class MiniMindBlock(nn.Module):
+
+    '''
+    一个Transformer层 = Attention + FFN ————Decoder Layer
+    '''
+
     def __init__(self, layer_id: int, config: MiniMindConfig):
         super().__init__()
         self.self_attn = Attention(config)
@@ -194,6 +226,11 @@ class MiniMindBlock(nn.Module):
         return hidden_states, present_key_value
 
 class MiniMindModel(nn.Module):
+
+    '''
+    把N个Block串起来 ————完整主干
+    '''
+
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.config = config
@@ -232,6 +269,10 @@ class MiniMindModel(nn.Module):
         return hidden_states, presents, aux_loss
 
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
+    '''
+    最外面包一层，加个输出头————完整模型
+    '''
+
     config_class = MiniMindConfig
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     def __init__(self, config: MiniMindConfig = None):
